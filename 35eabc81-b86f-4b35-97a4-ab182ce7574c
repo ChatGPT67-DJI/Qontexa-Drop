@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1020">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Qontexa Drop</title>
+<style>
+:root{--bg:#0b1020;--card:#161d36;--fg:#eef1ff;--mut:#8f98c0;--acc:#5b8cff;--ok:#2ecc8f}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);padding:16px;max-width:560px;margin:auto}
+h1{margin:8px 0 0;font-size:1.6rem}
+h1 span{color:var(--acc)}
+.sub{color:var(--mut);margin:4px 0 16px;font-size:.9rem}
+.card{background:var(--card);border-radius:16px;padding:14px;margin-bottom:14px}
+h2{font-size:1rem;margin:0 0 10px;color:var(--mut);font-weight:600}
+.peer{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid #232c50}
+.peer:first-of-type{border-top:0}
+.peer b{flex:1}
+.tag{font-size:.7rem;padding:2px 8px;border-radius:99px;background:#232c50;color:var(--mut)}
+.tag.near{background:#12382d;color:var(--ok)}
+button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:9px 14px;font-size:.9rem;cursor:pointer}
+button.alt{background:#2a3465}
+input[type=text]{background:#0b1020;border:1px solid #2a3465;color:var(--fg);border-radius:10px;padding:10px;font-size:1rem;width:130px;letter-spacing:3px;text-align:center}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.empty{color:var(--mut);font-size:.9rem}
+.item{padding:10px 0;border-top:1px solid #232c50;word-break:break-word;font-size:.9rem}
+.item:first-of-type{border-top:0}
+.item a{color:var(--ok)}
+progress{width:100%;height:8px}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#000c;padding:10px 16px;border-radius:12px;display:none;max-width:90%}
+</style>
+</head>
+<body>
+<h1>Qontexa <span>Drop</span></h1>
+<p class="sub">Du bist: <b id="me">…</b> · <span id="st">verbinde …</span></p>
+
+<div class="card">
+  <h2>Geräte</h2>
+  <div id="peers"></div>
+</div>
+
+<div class="card">
+  <h2>Weltweit per Code verbinden</h2>
+  <div class="row">
+    <input id="code" type="text" inputmode="numeric" maxlength="6" placeholder="000000">
+    <button id="join">Verbinden</button>
+    <button class="alt" id="gen">Neuen Code</button>
+    <button class="alt" id="leave">Trennen</button>
+  </div>
+  <p class="sub" id="codeinfo" style="margin-bottom:0">Beide Geräte geben denselben 6-stelligen Code ein.</p>
+</div>
+
+<div class="card">
+  <h2>Empfangen</h2>
+  <div id="inbox"><div class="empty">Noch nichts empfangen.</div></div>
+</div>
+
+<input type="file" id="picker" multiple hidden>
+<div id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+// ===== Einstellungen =====
+const BROKER = 'wss://broker.emqx.io:8084/mqtt';   // öffentlicher Vermittler (nur für den Verbindungsaufbau)
+const BASE = 'qontexa-drop/v1/';
+const ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' }
+  // { urls: 'turn:DEIN-TURN-SERVER:3478', username: 'USER', credential: 'PASSWORT' }
+];
+const CHUNK = 16384;
+
+const $ = id => document.getElementById(id);
+const ADJ = ['Blauer','Roter','Grüner','Gelber','Schneller','Kluger','Mutiger','Leiser'];
+const ANI = ['Fuchs','Adler','Wolf','Panda','Tiger','Otter','Falke','Luchs'];
+const rnd = a => a[Math.floor(Math.random() * a.length)];
+const myId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const myName = localStorage.getItem('qd-name') || (rnd(ADJ) + ' ' + rnd(ANI));
+try { localStorage.setItem('qd-name', myName); } catch {}
+$('me').textContent = myName;
+
+let nearbyTopic = null, codeTopic = null;
+let peers = {}, conns = {}, pending = {}, rx = {}, pickTarget = null;
+
+function toast(t) { const el = $('toast'); el.textContent = t; el.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => el.style.display = 'none', 3500); }
+
+// ===== Vermittlung über MQTT =====
+const client = mqtt.connect(BROKER, { clientId: 'qd-' + myId, reconnectPeriod: 3000, clean: true });
+const topics = () => [nearbyTopic, codeTopic].filter(Boolean);
+function pub(topic, o) { client.publish(topic, JSON.stringify({ ...o, from: myId })); }
+function announce(t) { (t ? [t] : topics()).forEach(x => pub(x, { type: 'hello', name: myName })); }
+function sub(t) { client.subscribe(t, () => announce(t)); }
+
+client.on('connect', () => { $('st').textContent = 'online'; topics().forEach(sub); });
+client.on('close', () => { $('st').textContent = 'getrennt …'; });
+client.on('message', (topic, payload) => {
+  let m; try { m = JSON.parse(payload.toString()); } catch { return; }
+  if (!m.from || m.from === myId) return;
+  if (m.type === 'hello') {
+    const isNew = !peers[m.from];
+    const p = peers[m.from] = peers[m.from] || { topics: {} };
+    p.name = m.name; p.topics[topic] = Date.now();
+    if (isNew) announce(topic);
+    refresh();
+  } else if (m.type === 'bye') { delete peers[m.from]; refresh(); }
+  else if (m.type === 'signal' && m.to === myId) onSignal(m.from, m.data);
+});
+setInterval(() => announce(), 10000);
+setInterval(() => {
+  let ch = false;
+  for (const id in peers) {
+    for (const t in peers[id].topics) if (Date.now() - peers[id].topics[t] > 30000) { delete peers[id].topics[t]; ch = true; }
+    if (!Object.keys(peers[id].topics).length) { delete peers[id]; ch = true; }
+  }
+  if (ch) refresh();
+}, 5000);
+addEventListener('pagehide', () => topics().forEach(t => pub(t, { type: 'bye' })));
+
+function sig(id, data) {
+  const p = peers[id]; if (!p) return;
+  const t = Object.keys(p.topics)[0]; if (t) pub(t, { type: 'signal', to: id, data });
+}
+
+// Raum "in der Nähe" (gleiches WLAN) über Netlify-Funktion
+fetch('/.netlify/functions/room').then(r => r.json()).then(j => {
+  nearbyTopic = BASE + 'ip/' + j.room;
+  if (client.connected) sub(nearbyTopic);
+}).catch(() => toast('Nähe-Erkennung nicht verfügbar – nutze den Code.'));
+
+// ===== Geräteliste =====
+function refresh() {
+  const box = $('peers'); box.innerHTML = '';
+  const ids = Object.keys(peers);
+  if (!ids.length) { box.innerHTML = '<div class="empty">Kein Gerät gefunden. Öffne Qontexa Drop auf einem zweiten Gerät im gleichen WLAN – oder nutze den Code unten.</div>'; return; }
+  ids.forEach(id => {
+    const p = peers[id], near = nearbyTopic && p.topics[nearbyTopic];
+    const d = document.createElement('div'); d.className = 'peer';
+    const n = document.createElement('b'); n.textContent = p.name;
+    const t = document.createElement('span'); t.className = 'tag' + (near ? ' near' : ''); t.textContent = near ? 'In der Nähe' : 'Per Code';
+    const bf = document.createElement('button'); bf.textContent = 'Dateien';
+    bf.onclick = () => { pickTarget = id; $('picker').click(); };
+    const bt = document.createElement('button'); bt.className = 'alt'; bt.textContent = 'Text';
+    bt.onclick = () => { const s = prompt('Text an ' + p.name + ':'); if (s) sendText(id, s); };
+    d.append(n, t, bf, bt); box.append(d);
+  });
+}
+refresh();
+$('picker').onchange = async e => {
+  const files = [...e.target.files]; e.target.value = '';
+  for (const f of files) { try { await sendFile(pickTarget, f); } catch (err) { toast('Fehler: ' + err.message); break; } }
+};
+
+// ===== Code-Raum =====
+function leaveCode() {
+  if (!codeTopic) return;
+  pub(codeTopic, { type: 'bye' }); client.unsubscribe(codeTopic);
+  for (const id in peers) { delete peers[id].topics[codeTopic]; if (!Object.keys(peers[id].topics).length) delete peers[id]; }
+  codeTopic = null; refresh();
+}
+function joinCode(c) {
+  c = String(c).replace(/\D/g, '').slice(0, 6);
+  if (c.length !== 6) return toast('Bitte 6 Ziffern eingeben');
+  leaveCode(); $('code').value = c; codeTopic = BASE + 'code/' + c;
+  if (client.connected) sub(codeTopic);
+  $('codeinfo').textContent = 'Verbunden mit Code ' + c + ' – gib ihn auf dem anderen Gerät ein.';
+}
+$('join').onclick = () => joinCode($('code').value);
+$('gen').onclick = () => joinCode(String(Math.floor(100000 + Math.random() * 900000)));
+$('leave').onclick = () => { leaveCode(); $('codeinfo').textContent = 'Getrennt.'; };
+{ const c = new URLSearchParams(location.search).get('code'); if (c) joinCode(c); }
+
+// ===== WebRTC =====
+function newPC(id) {
+  const pc = new RTCPeerConnection({ iceServers: ICE });
+  pc.onicecandidate = e => e.candidate && sig(id, { candidate: e.candidate });
+  pc.onconnectionstatechange = () => { if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) delete conns[id]; };
+  return pc;
+}
+function setupDC(id, dc) { dc.binaryType = 'arraybuffer'; conns[id].dc = dc; dc.onmessage = e => onData(id, e.data); }
+
+async function getChannel(id) {
+  if (conns[id] && conns[id].dc && conns[id].dc.readyState === 'open') return conns[id].dc;
+  const pc = newPC(id), dc = pc.createDataChannel('qd');
+  conns[id] = { pc, dc }; setupDC(id, dc);
+  await pc.setLocalDescription(await pc.createOffer());
+  sig(id, { sdp: pc.localDescription });
+  await new Promise((res, rej) => { dc.onopen = res; setTimeout(() => rej(new Error('Verbindung nicht möglich (TURN nötig?)')), 20000); });
+  return dc;
+}
+async function drain(id) { const c = conns[id]; while (pending[id] && pending[id].length) await c.pc.addIceCandidate(pending[id].shift()); }
+
+async function onSignal(id, d) {
+  if (d.sdp) {
+    if (d.sdp.type === 'offer') {
+      const pc = newPC(id); conns[id] = { pc };
+      pc.ondatachannel = e => setupDC(id, e.channel);
+      await pc.setRemoteDescription(d.sdp);
+      await pc.setLocalDescription(await pc.createAnswer());
+      sig(id, { sdp: pc.localDescription });
+      await drain(id);
+    } else if (conns[id]) { await conns[id].pc.setRemoteDescription(d.sdp); await drain(id); }
+  } else if (d.candidate) {
+    const c = conns[id];
+    if (c && c.pc.remoteDescription) { try { await c.pc.addIceCandidate(d.candidate); } catch {} }
+    else (pending[id] = pending[id] || []).push(d.candidate);
+  }
+}
+
+// ===== Senden =====
+async function sendText(id, text) {
+  try { const dc = await getChannel(id); dc.send(JSON.stringify({ t: 'text', text })); toast('Text gesendet'); } catch (e) { toast('Fehler: ' + e.message); }
+}
+async function sendFile(id, file) {
+  const dc = await getChannel(id);
+  dc.bufferedAmountLowThreshold = 1 << 20;
+  dc.send(JSON.stringify({ t: 'meta', name: file.name, size: file.size, type: file.type }));
+  for (let o = 0; o < file.size; o += CHUNK) {
+    if (dc.bufferedAmount > 4 << 20) await new Promise(r => dc.addEventListener('bufferedamountlow', r, { once: true }));
+    dc.send(await file.slice(o, o + CHUNK).arrayBuffer());
+    if ((o / CHUNK) % 50 === 0) toast('Sende ' + file.name + ' … ' + Math.round(o / file.size * 100) + ' %');
+  }
+  dc.send(JSON.stringify({ t: 'end' }));
+  toast(file.name + ' gesendet ✓');
+}
+
+// ===== Empfangen =====
+function addItem(node) {
+  const box = $('inbox'); if (box.querySelector('.empty')) box.innerHTML = '';
+  node.className = 'item'; box.prepend(node);
+}
+function onData(id, data) {
+  if (typeof data === 'string') {
+    const m = JSON.parse(data);
+    if (m.t === 'meta') {
+      const p = document.createElement('progress'); p.max = m.size || 1; p.value = 0;
+      const w = document.createElement('div'); w.textContent = '⬇ ' + m.name; w.append(p); addItem(w);
+      rx[id] = { m, parts: [], got: 0, prog: p, wrap: w };
+    } else if (m.t === 'end' && rx[id]) {
+      const r = rx[id], blob = new Blob(r.parts, { type: r.m.type || 'application/octet-stream' });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = r.m.name; a.textContent = 'Speichern: ' + r.m.name + ' (' + (r.m.size / 1048576).toFixed(2) + ' MB)';
+      r.wrap.replaceChildren(a);
+      if (blob.type.startsWith('image/')) { const im = document.createElement('img'); im.src = a.href; im.style.cssText = 'max-width:100%;border-radius:10px;margin-top:8px;display:block'; r.wrap.append(im); }
+      delete rx[id]; toast('Empfangen: ' + r.m.name);
+    } else if (m.t === 'text') {
+      const d = document.createElement('div'); d.textContent = '💬 ' + m.text; addItem(d);
+    }
+  } else if (rx[id]) {
+    rx[id].parts.push(data); rx[id].got += data.byteLength; rx[id].prog.value = rx[id].got;
+  }
+}
+</script>
+</body>
+</html>
